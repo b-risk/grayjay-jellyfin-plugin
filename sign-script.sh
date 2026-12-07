@@ -1,7 +1,7 @@
 #!/bin/sh
 
 # Signs JellyfinScript.js and updates the embedded signature / public key
-# constants in config-generator.html (the generated configs carry them, so
+# constants in index.html (the generated configs carry them, so
 # Grayjay can verify the script).
 #
 # Usage:
@@ -9,7 +9,7 @@
 #   sh ./sign-script.sh
 
 JS_FILE_PATH=${1:-./JellyfinScript.js}
-PAGE_FILE_PATH=${2:-./config-generator.html}
+PAGE_FILE_PATH=${2:-./index.html}
 
 # Decode and save the private key to a temporary file
 echo "$SIGNING_PRIVATE_KEY" | base64 -d > tmp_private_key.pem

@@ -66,7 +66,7 @@
     Generates your personalized Grayjay plugin config for your own Jellyfin server.
     No credentials needed here — you sign in inside Grayjay afterwards, and Grayjay
     captures the token from your server's own login page
-    (<code>login.html</code> from the repository, copied to <code>&lt;server&gt;/web/login.html</code>).
+    (you'll sign in on Jellyfin's own web UI — the same one you use in the browser).
   </p>
 
   <input id="server" placeholder="http://jellyfin.local:8096" autocomplete="off">
@@ -2416,7 +2416,7 @@ function buildConfig(serverInput) {
     scriptSignature: SCRIPT_SIGNATURE,
     scriptPublicKey: SCRIPT_PUBLIC_KEY,
     iconUrl: ICON_URL,
-    version: 11,
+    version: 12,
     id: "1d00dfbf-aa8d-4e3a-8d52-d63e5999fe09-" + host,
     packages: ["Http"],
     allowEval: false,
@@ -2424,16 +2424,20 @@ function buildConfig(serverInput) {
     constants: {
       uri: server,
       client: "Grayjay Jellyfin plugin",
-      version: "11",
+      version: "12",
       device_name: "Grayjay Jellyfin plugin"
     },
     authentication: {
-      loginUrl: server + "/web/login.html",
+      loginUrl: server + "/web/",
+      completionUrl: server + "/Sessions/Capabilities/Full",
       headersToFind: ["Authorization"],
       cookiesToFind: [],
       userAgent: "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.230 Mobile Safari/537.36"
     },
-    changelog: { "11": ["Signed release"] },
+    changelog: {
+      "12": ["Login now uses Jellyfin's own web UI — no file needs to be copied to the server"],
+      "11": ["Signed release"]
+    },
     installUrl: configUrl
   };
 }
@@ -2446,7 +2450,7 @@ function generateConfig() {
     document.getElementById("configout").style.display = "block";
     document.getElementById("qrwrap").style.display = "block";
     renderQr("grayjay://plugin/" + cfg.installUrl);
-    status.textContent = "Copy JellyfinConfig.json and login.html into your server's web UI directory (/web/), then scan the QR.";
+    status.textContent = "Copy JellyfinConfig.json into your server's web UI directory (/web/), then scan the QR.";
     status.className = "ok";
   } catch (e) {
     status.textContent = e.message;

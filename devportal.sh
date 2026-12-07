@@ -134,7 +134,8 @@ config = {
     "allowUrls": [host],
     "constants": {"uri": server, "client": "Grayjay Jellyfin plugin", "version": "11", "device_name": "Grayjay Jellyfin plugin"},
     "authentication": {
-        "loginUrl": server + "/web/login.html",
+        "loginUrl": server + "/web/",
+        "completionUrl": server + "/Sessions/Capabilities/Full",
         "headersToFind": ["Authorization"],
         "cookiesToFind": [],
         "userAgent": "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.230 Mobile Safari/537.36",
