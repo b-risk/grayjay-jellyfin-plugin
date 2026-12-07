@@ -1,8 +1,5 @@
-> [!NOTE]
-> This plugin connects **directly to your own Jellyfin server** — no authentication proxy and
-> nothing self-hosted. Logging in happens on **Jellyfin's own web login page** inside Grayjay;
-> Grayjay captures the token the moment Jellyfin confirms the session. The only per-server step
-> is copying one generated file into Jellyfin's web UI directory (see [Setup](#installation--setup)).
+> [!WARN]
+> FUTO is working on an official Jellyfin plugin, therefore this project is obsolete.
 
 ### Grayjay Jellyfin Plugin
 This is a fork of awlexus's Jellyfin plugin adding significant changes including platform parity and removing the dependency on a proxy, the generator also now runs through GitHub pages.
