@@ -79,6 +79,11 @@
 </div>
 
 <script>
+const SCRIPT_SIGNATURE = "ABXeIvtim7ObkiB4POzbhrOD2q5FgBYkGjwyyo98hrSvGESM2yZbzTiJj4wQuPRXc9hBoGr1rxPPb3zne4FQDg+qKKsKJmi+UJjgC16S6WpMqxl83gAhvf6uvad5pm60lzBOgV30NypZtSsL6lihg8aW4eYJKkeq4xmK4r3cjXEelneJiOy5uKCgY4C722SmuQLPfTWJU10VE/5s+SxjEwsWKZTxRGZYppUqqe283Mu6WLnAVrUsHRdc3GGN9i7o/4Po+Ywu62S3q1qFX70gW4UYaHMcj6vwFs+feLagJLnsDCxciD8b1/ru0xw1o6/U9JWNHNJp5IlhazMHOCSNKw==";
+const SCRIPT_PUBLIC_KEY = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwZvsFJWq+NS4z6Ymcsk8L4JcpbCheaQb2XKjfdz1sEEp4evgsVVFWPW1PcoF+KHwkxkoeqEyH6xwTzF083E4H1xHpt3hZzkZGlyLbFNE/zykpZ6CebuYwV0tIQeciUe4k/sASIW88COEpr4cP1L4PnpsQVgBYHbSDWC8184TZn4a2aBokmuEuOAIp1S3j9SDV2bxwv8i20E62ziybn9LpKQqrXf1wzXw90ZQWMx8ew4vbYCGsJszg4L9PE1CcahRlX5yqlyduh6SWii7+MgtA5GFrKnsWSPfO4Lq6A/t1o12yaqaPyqNu9GDfGsW7LajsPTVIQsM4E6YVzMMofSs3QIDAQAB";
+const SCRIPT_URL = "https://raw.githubusercontent.com/b-risk/grayjay-jellyfin-plugin/refs/heads/master/JellyfinScript.js";
+const ICON_URL = "https://raw.githubusercontent.com/b-risk/grayjay-jellyfin-plugin/refs/heads/master/JellyfinIcon.png";
+
 function buildConfig(serverInput) {
   let server = serverInput.trim().replace(/\/+$/, "");
   if (!/^https?:\/\//.test(server)) server = "http://" + server;
@@ -89,12 +94,14 @@ function buildConfig(serverInput) {
   return {
     name: "Jellyfin (" + host + ")",
     description: "Your own Jellyfin server: browse, search and play your library. Authenticates through a one-time web login, talks to your server directly - no proxy.",
-    author: "awlexus",
-    authorUrl: "https://github.com/Awlexus",
-    repositoryUrl: "https://github.com/Awlexus/grayjay-jellyfin-plugin",
+    author: "b-risk",
+    authorUrl: "https://github.com/b-risk",
+    repositoryUrl: "https://github.com/b-risk/grayjay-jellyfin-plugin",
     sourceUrl: "",
-    scriptUrl: "https://raw.githubusercontent.com/Awlexus/grayjay-jellyfin-plugin/refs/heads/master/JellyfinScript.js",
-    iconUrl: "https://raw.githubusercontent.com/Awlexus/grayjay-jellyfin-plugin/refs/heads/master/JellyfinIcon.png",
+    scriptUrl: SCRIPT_URL,
+    scriptSignature: SCRIPT_SIGNATURE,
+    scriptPublicKey: SCRIPT_PUBLIC_KEY,
+    iconUrl: ICON_URL,
     version: 11,
     id: "1d00dfbf-aa8d-4e3a-8d52-d63e5999fe09-" + host,
     packages: ["Http"],

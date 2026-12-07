@@ -122,8 +122,8 @@ bust = str(int(time.time()))
 config = {
     "name": "Jellyfin (%s)" % host,
     "description": "Your own Jellyfin server: browse, search and play your library. Authenticates through a one-time web login, talks to your server directly - no proxy.",
-    "author": "awlexus",
-    "authorUrl": "https://github.com/Awlexus",
+    "author": "b-risk",
+    "authorUrl": "https://github.com/b-risk",
     "sourceUrl": base + "JellyfinConfig.json?v=" + bust,
     "scriptUrl": base + "JellyfinScript.js?v=" + bust,
     "iconUrl": base + "JellyfinIcon.png?v=" + bust,
