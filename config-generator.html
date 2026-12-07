@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Grayjay — Jellyfin plugin config generator</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    font-family: system-ui, sans-serif;
+    background: #101014;
+    color: #e8e8ec;
+    display: flex;
+    justify-content: center;
+    min-height: 100vh;
+    margin: 0;
+    padding: 24px 16px;
+  }
+  .card {
+    background: #1b1b21;
+    padding: 32px;
+    border-radius: 12px;
+    width: 100%;
+    max-width: 560px;
+    height: fit-content;
+  }
+  h2 { margin: 0 0 4px; font-size: 20px; }
+  p, li { color: #b9b9c2; font-size: 14px; line-height: 1.5; margin: 6px 0; }
+  code { color: #8fd3e8; }
+  input, textarea {
+    width: 100%;
+    padding: 11px 12px;
+    margin: 6px 0 12px;
+    border: 1px solid #33333c;
+    border-radius: 8px;
+    background: #101014;
+    color: #e8e8ec;
+    font-size: 14px;
+  }
+  textarea { font-family: ui-monospace, monospace; min-height: 220px; white-space: pre; }
+  input:focus, textarea:focus { outline: 2px solid #00a4dc; border-color: transparent; }
+  button {
+    padding: 11px 16px;
+    background: #00a4dc;
+    color: #fff;
+    border: 0;
+    border-radius: 8px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button.secondary { background: #2c2c34; }
+  #status { font-size: 14px; min-height: 20px; }
+  .ok { color: #66c77c; }
+  .err { color: #f27d7d; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h2>Jellyfin plugin — config generator</h2>
+  <p>
+    Generates your personalized Grayjay plugin config for your own Jellyfin server.
+    No credentials needed here — you sign in inside Grayjay afterwards, and Grayjay
+    captures the token from your server's own login page
+    (<code>login.html</code> from the repository, copied to <code>&lt;server&gt;/web/login.html</code>).
+  </p>
+
+  <input id="server" placeholder="http://jellyfin.local:8096" autocomplete="off">
+  <button onclick="generateConfig()">Generate config</button>
+  <p id="status"></p>
+
+  <div id="configout" class="hidden">
+    <textarea id="configjson" spellcheck="false"></textarea>
+    <button class="secondary" onclick="copyConfig()">Copy config</button>
+    <button class="secondary" onclick="downloadConfig()">Download JellyfinConfig.json</button>
+  </div>
+</div>
+
+<script>
+function buildConfig(serverInput) {
+  let server = serverInput.trim().replace(/\/+$/, "");
+  if (!/^https?:\/\//.test(server)) server = "http://" + server;
+  let host;
+  try { host = new URL(server).hostname; }
+  catch (e) { throw new Error("that doesn't look like a url"); }
+  if (!host) throw new Error("could not read the server host");
+  return {
+    name: "Jellyfin (" + host + ")",
+    description: "Your own Jellyfin server: browse, search and play your library. Authenticates through a one-time web login, talks to your server directly - no proxy.",
+    author: "awlexus",
+    authorUrl: "https://github.com/Awlexus",
+    repositoryUrl: "https://github.com/Awlexus/grayjay-jellyfin-plugin",
+    sourceUrl: "",
+    scriptUrl: "https://raw.githubusercontent.com/Awlexus/grayjay-jellyfin-plugin/refs/heads/master/JellyfinScript.js",
+    iconUrl: "https://raw.githubusercontent.com/Awlexus/grayjay-jellyfin-plugin/refs/heads/master/JellyfinIcon.png",
+    version: 11,
+    id: "1d00dfbf-aa8d-4e3a-8d52-d63e5999fe09-" + host,
+    packages: ["Http"],
+    allowEval: false,
+    allowUrls: [host],
+    constants: {
+      uri: server,
+      client: "Grayjay Jellyfin plugin",
+      version: "11",
+      device_name: "Grayjay Jellyfin plugin"
+    },
+    authentication: {
+      loginUrl: server + "/web/login.html",
+      headersToFind: ["Authorization"],
+      cookiesToFind: [],
+      userAgent: "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.230 Mobile Safari/537.36"
+    },
+    changelog: { "11": ["Signed release"] }
+  };
+}
+
+function generateConfig() {
+  const status = document.getElementById("status");
+  try {
+    const cfg = buildConfig(document.getElementById("server").value);
+    document.getElementById("configout").classList.remove("hidden");
+    document.getElementById("configjson").value = JSON.stringify(cfg, null, 2);
+    status.textContent = "Complete config generated — copy or download it below.";
+    status.className = "ok";
+  } catch (e) {
+    status.textContent = e.message;
+    status.className = "err";
+    document.getElementById("configout").classList.add("hidden");
+  }
+}
+
+function copyConfig() {
+  const t = document.getElementById("configjson");
+  t.select();
+  navigator.clipboard.writeText(t.value);
+}
+
+function downloadConfig() {
+  const blob = new Blob([document.getElementById("configjson").value], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "JellyfinConfig.json";
+  a.click();
+}
+</script>
+</body>
+</html>

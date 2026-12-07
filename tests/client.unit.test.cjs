@@ -174,7 +174,9 @@ test('extractAuthors caches looked-up authors and avoids duplicate HTTP calls', 
     assert.equal(mock.state.getCalls.length, 1);
 
     const second = runtime.client.extractAuthors(items, authors);
-    assert.equal(second.length, 0);
+    // cached authors resolve without another lookup instead of collapsing to []
+    assert.equal(second.length, 2);
+    assert.equal(second[0], first[0]);
     assert.equal(mock.state.getCalls.length, 1);
   } finally {
     runtime.restore();
@@ -196,7 +198,8 @@ test('extractAuthors tolerates missing artist/studio arrays', () => {
     ];
 
     const result = runtime.client.extractAuthors(items, authors);
-    assert.deepEqual(result, []);
+    // items without an author keep their slot as null
+    assert.deepEqual(result, [null, null, null]);
     assert.equal(mock.state.getCalls.length, 0);
   } finally {
     runtime.restore();
@@ -278,7 +281,7 @@ test('getContentDetails accepts web details URLs and resolves item id', () => {
     runtime.client.getContentDetails('https://jf.example/web/#/details?id=video-1&type=Video');
 
     const [firstBatch] = mock.state.batchRequests;
-    assert.equal(firstBatch[0].url, 'https://jf.example/Items/video-1?fields=DateCreated');
+    assert.equal(firstBatch[0].url, 'https://jf.example/Items/video-1?fields=DateCreated,Chapters');
     assert.equal(firstBatch[1].url, 'https://jf.example/Items/video-1/PlaybackInfo');
   } finally {
     runtime.restore();
@@ -326,7 +329,7 @@ test('getContentDetails parses item id from /Items URL even with different host'
     const [firstBatch] = mock.state.batchRequests;
     assert.equal(
       firstBatch[0].url,
-      'https://jellyfin.internal.local/Items/0aab41166ec0a0feb175c3359d80974c?fields=DateCreated',
+      'https://jellyfin.internal.local/Items/0aab41166ec0a0feb175c3359d80974c?fields=DateCreated,Chapters',
     );
     assert.equal(
       firstBatch[1].url,
@@ -589,9 +592,11 @@ test('getContentDetails keeps working audio playback path and uses album cover t
     const details = runtime.client.getContentDetails('https://jf.example/web/#/details?id=audio-1&type=Audio');
     const descriptor = details.video;
 
-    assert.ok(Array.isArray(descriptor.videoSources));
-    assert.equal(descriptor.videoSources.length, 1);
-    assert.equal(descriptor.videoSources[0].plugin_type, 'AudioUrlSource');
+    // audio content is presented as an audio-only (un-muxed) descriptor, like SoundCloud
+    assert.ok(Array.isArray(descriptor.audioSources));
+    assert.equal(descriptor.audioSources.length, 1);
+    assert.equal(descriptor.audioSources[0].plugin_type, 'AudioUrlSource');
+    assert.equal(descriptor.videoSources.length, 0);
     assert.equal(
       details.thumbnails.sources[0].url.includes('/Items/album-1/Images/Primary'),
       true,
@@ -653,9 +658,10 @@ test('getContentDetails keeps transcode-only audio playable and uses track image
     const descriptor = details.video;
 
     assert.ok(Array.isArray(descriptor.videoSources));
-    assert.equal(descriptor.videoSources.length, 1);
-    assert.equal(descriptor.videoSources[0].plugin_type, 'HLSSource');
-    assert.equal(descriptor.videoSources[0].url, 'https://jf.example/Audio/audio-2/universal');
+    assert.equal(descriptor.audioSources.length, 1);
+    assert.equal(descriptor.audioSources[0].plugin_type, 'HLSSource');
+    assert.equal(descriptor.videoSources.length, 0);
+    assert.equal(descriptor.audioSources[0].url, 'https://jf.example/Audio/audio-2/universal');
     assert.equal(
       details.thumbnails.sources[0].url.includes('/Items/audio-2/Images/Primary'),
       true,
@@ -704,9 +710,37 @@ test('getPlaylist resolves web details URL to item API and emits web details URL
   }
 });
 
-test('getChannelContents extracts id from web details URL', () => {
+test('getChannelContents for a series starts at the newest season, episodes ascending', () => {
   const mock = createMockHttp({
     getQueue: [
+      {
+        isOk: true,
+        body: JSON.stringify({
+          Items: [
+            { Id: 's0', Type: 'Season', Name: 'Specials', IndexNumber: 0 },
+            { Id: 's1', Type: 'Season', Name: 'Season 1', IndexNumber: 1 },
+            { Id: 's2', Type: 'Season', Name: 'Season 2', IndexNumber: 2 },
+          ],
+          TotalRecordCount: 3,
+        }),
+      },
+      {
+        isOk: true,
+        body: JSON.stringify({
+          Items: [
+            { Id: 'e1', Type: 'Episode', MediaType: 'Video', Name: 'S2E1', ParentIndexNumber: 2, IndexNumber: 1, RunTimeTicks: 1_000_000_000, UserData: null },
+            { Id: 'e2', Type: 'Episode', MediaType: 'Video', Name: 'S2E2', ParentIndexNumber: 2, IndexNumber: 2, RunTimeTicks: 1_000_000_000, UserData: null },
+          ],
+          TotalRecordCount: 2,
+        }),
+      },
+      {
+        isOk: true,
+        body: JSON.stringify({
+          Items: [],
+          TotalRecordCount: 0,
+        }),
+      },
       {
         isOk: true,
         body: JSON.stringify({
@@ -722,8 +756,20 @@ test('getChannelContents extracts id from web details URL', () => {
     runtime.client.enable(defaultConfig());
 
     const pager = runtime.client.getChannelContents('https://jf.example/web/#/details?id=series-42&type=Series');
-    assert.equal(pager.results.length, 0);
-    assert.equal(mock.state.getCalls[0].url, 'https://jf.example/Items?ParentId=series-42&limit=20');
+    // newest season first (Season 2), episodes newest-first (Crunchyroll parity), specials last
+    assert.deepEqual(pager.results.map((x) => x.name), ['S2E2', 'S2E1']);
+    assert.equal(mock.state.getCalls[0].url, 'https://jf.example/Shows/series-42/Seasons');
+    assert.equal(mock.state.getCalls[1].url, 'https://jf.example/Shows/series-42/Episodes?seasonId=s2');
+    assert.equal(pager.hasMore, true);
+
+    const next = pager.nextPage();
+    assert.deepEqual(next.results.map((x) => x.name), []);
+    assert.equal(mock.state.getCalls[2].url, 'https://jf.example/Shows/series-42/Episodes?seasonId=s1');
+    assert.equal(next.hasMore, true);
+
+    const last = next.nextPage();
+    assert.equal(mock.state.getCalls[3].url, 'https://jf.example/Shows/series-42/Episodes?seasonId=s0');
+    assert.equal(last.hasMore, false);
   } finally {
     runtime.restore();
   }
@@ -781,6 +827,210 @@ test('JellyfinContentPager applies pagination and hasMore correctly', () => {
     assert.equal(pager.hasMore, false);
     assert.equal(pager.results.length, 1);
     assert.equal(mock.state.getCalls[1].url, 'https://jf.example/Items?limit=1&startIndex=1');
+  } finally {
+    runtime.restore();
+  }
+});
+
+test('isChannelUrl returns false instead of throwing when the lookup fails', () => {
+  const mock = createMockHttp({
+    getQueue: [
+      { isOk: false, code: 500, body: 'server error' },
+    ],
+  });
+  const runtime = loadClient(mock.http);
+
+  try {
+    runtime.client.enable(defaultConfig());
+
+    assert.equal(runtime.client.isChannelUrl('https://jf.example/web/#/details?id=broken-1'), false);
+  } finally {
+    runtime.restore();
+  }
+});
+
+test('formatItem skips unknown item types instead of throwing', () => {
+  const mock = createMockHttp();
+  const runtime = loadClient(mock.http);
+
+  try {
+    runtime.client.enable(defaultConfig());
+
+    const results = runtime.client.formatEntries({
+      items: [
+        { Id: 'mystery-1', Type: 'Book', MediaType: null, Name: 'Mystery', UserData: null },
+        { Id: 'video-1', Type: 'Episode', MediaType: 'Video', Name: 'Episode', RunTimeTicks: 1_000_000_000, UserData: null },
+      ],
+      authors: [null, null],
+    });
+
+    assert.equal(results.length, 1);
+    assert.equal(results[0].name, 'Episode');
+  } finally {
+    runtime.restore();
+  }
+});
+
+test('direct-play video sources use static=true so players can seek', () => {
+  const mock = createMockHttp({
+    batchQueue: [[
+      {
+        isOk: true,
+        body: JSON.stringify({
+          Id: 'video-1', Type: 'Movie', Name: 'Movie One', RunTimeTicks: 30_000_000,
+        }),
+      },
+      {
+        isOk: true,
+        body: JSON.stringify({
+          MediaSources: [
+            { Id: 'ms-1', RunTimeTicks: 30_000_000, Container: 'mp4', SupportsDirectPlay: true,
+              MediaStreams: [{ Type: 'Video', Codec: 'h264', Width: 1920, Height: 1080 }] },
+          ],
+        }),
+      },
+    ]],
+  });
+  const runtime = loadClient(mock.http);
+
+  try {
+    runtime.client.enable(defaultConfig());
+    const detail = runtime.client.getContentDetails('https://jf.example/web/#/details?id=video-1&type=Video');
+
+    const source = detail.video.videoSources[0];
+    assert.equal(source.name, 'Original');
+    assert.ok(source.url.includes('?static=true'), 'direct url should carry static=true: ' + source.url);
+  } finally {
+    runtime.restore();
+  }
+});
+
+test('getContentChapters maps Jellyfin chapters with seconds timestamps', () => {
+  const mock = createMockHttp({
+    getQueue: [
+      {
+        isOk: true,
+        body: JSON.stringify({
+          Id: 'video-1',
+          RunTimeTicks: 120_000_0000_0,
+          Chapters: [
+            { Name: 'Intro', StartPositionTicks: 0 },
+            { Name: 'Part', StartPositionTicks: 600_0000000 },
+          ],
+        }),
+      },
+    ],
+  });
+  const runtime = loadClient(mock.http);
+
+  try {
+    runtime.client.enable(defaultConfig());
+
+    const chapters = runtime.client.getContentChapters('https://jf.example/web/#/details?id=video-1&type=Video');
+    assert.equal(chapters.length, 2);
+    assert.equal(chapters[0].name, 'Intro');
+    assert.equal(chapters[0].timeStart, 0);
+    assert.equal(chapters[0].timeEnd, 600);
+    assert.equal(chapters[1].timeStart, 600);
+    assert.equal(chapters[1].timeEnd, 1200);
+  } finally {
+    runtime.restore();
+  }
+});
+
+test('getContentRecommendations pagers the similar items endpoint', () => {
+  const mock = createMockHttp({
+    getQueue: [
+      {
+        isOk: true,
+        body: JSON.stringify({
+          Items: [{ Id: 'sim-1', Type: 'Movie', MediaType: 'Video', Name: 'Similar One', RunTimeTicks: 1_000_000_000, UserData: null }],
+          TotalRecordCount: 1,
+        }),
+      },
+    ],
+  });
+  const runtime = loadClient(mock.http);
+
+  try {
+    runtime.client.enable(defaultConfig());
+
+    const pager = runtime.client.getContentRecommendations('https://jf.example/web/#/details?id=video-1&type=Movie');
+    assert.equal(pager.results.length, 1);
+    assert.equal(mock.state.getCalls[0].url, 'https://jf.example/Items/video-1/Similar?limit=20');
+  } finally {
+    runtime.restore();
+  }
+});
+
+test('getChannelPlaylists maps seasons of a series', () => {
+  const mock = createMockHttp({
+    getQueue: [
+      {
+        isOk: true,
+        body: JSON.stringify({
+          Items: [
+            { Id: 'season-1', Type: 'Season', Name: 'Season 1' },
+            { Id: 'season-2', Type: 'Season', Name: 'Season 2' },
+          ],
+          TotalRecordCount: 2,
+        }),
+      },
+    ],
+  });
+  const runtime = loadClient(mock.http);
+
+  try {
+    runtime.client.enable(defaultConfig());
+
+    const pager = runtime.client.getChannelPlaylists('https://jf.example/web/#/details?id=series-1&type=Series');
+    assert.equal(pager.results.length, 2);
+    assert.equal(mock.state.getCalls[0].url, 'https://jf.example/Shows/series-1/Seasons');
+  } finally {
+    runtime.restore();
+  }
+});
+
+test('getUserPlaylists lists the user playlist urls', () => {
+  const mock = createMockHttp({
+    getQueue: [
+      {
+        isOk: true,
+        body: JSON.stringify({
+          Items: [{ Id: 'pl-1', Type: 'Playlist', Name: 'My Playlist' }],
+          TotalRecordCount: 1,
+        }),
+      },
+    ],
+  });
+  const runtime = loadClient(mock.http);
+
+  try {
+    runtime.client.enable(defaultConfig());
+
+    const urls = runtime.client.getUserPlaylists();
+    assert.deepEqual(urls, ['https://jf.example/web/#/details?id=pl-1&type=Playlist']);
+  } finally {
+    runtime.restore();
+  }
+});
+
+test('searchChannelContents searches within the channel', () => {
+  const mock = createMockHttp({
+    getQueue: [
+      {
+        isOk: true,
+        body: JSON.stringify({ Items: [], TotalRecordCount: 0 }),
+      },
+    ],
+  });
+  const runtime = loadClient(mock.http);
+
+  try {
+    runtime.client.enable(defaultConfig());
+
+    runtime.client.searchChannelContents('https://jf.example/web/#/details?id=series-1&type=Series', 'pilot');
+    assert.equal(mock.state.getCalls[0].url, 'https://jf.example/Shows/series-1/Episodes?searchTerm=pilot&limit=20');
   } finally {
     runtime.restore();
   }

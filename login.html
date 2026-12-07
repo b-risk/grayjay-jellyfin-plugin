@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Grayjay — Jellyfin login</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    font-family: system-ui, sans-serif;
+    background: #101014;
+    color: #e8e8ec;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    margin: 0;
+    padding: 16px;
+  }
+  .card {
+    background: #1b1b21;
+    padding: 32px;
+    border-radius: 12px;
+    width: 100%;
+    max-width: 360px;
+  }
+  h2 { margin: 0 0 4px; font-size: 20px; }
+  .hint { color: #9a9aa4; font-size: 13px; margin: 0 0 18px; line-height: 1.45; }
+  input {
+    width: 100%;
+    padding: 11px 12px;
+    margin-bottom: 10px;
+    border: 1px solid #33333c;
+    border-radius: 8px;
+    background: #101014;
+    color: #e8e8ec;
+    font-size: 15px;
+  }
+  input:focus { outline: 2px solid #00a4dc; border-color: transparent; }
+  button {
+    width: 100%;
+    padding: 12px;
+    background: #00a4dc;
+    color: #fff;
+    border: 0;
+    border-radius: 8px;
+    font-size: 16px;
+    font-weight: 600;
+    cursor: pointer;
+    margin-top: 6px;
+  }
+  button:disabled { opacity: .55; cursor: default; }
+  #status { font-size: 14px; margin: 14px 0 0; min-height: 20px; line-height: 1.45; }
+  .ok { color: #66c77c; }
+  .err { color: #f27d7d; }
+  .meta { color: #6d6d78; font-size: 12px; margin-top: 18px; line-height: 1.5; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h2>Sign in to Jellyfin</h2>
+    <p class="hint">
+      Your credentials are sent straight to your own Jellyfin server, and only the
+      access token is handed to Grayjay. Nothing is sent anywhere else.
+    </p>
+    <input id="server" placeholder="Server url (http://…:8096)" autocomplete="off">
+    <input id="username" placeholder="Username" autocomplete="off">
+    <input id="password" type="password" placeholder="Password">
+    <button id="go" onclick="go()">Sign in</button>
+    <p id="status"></p>
+    <p class="meta">
+      Grayjay captures the token from this page's requests and closes this window
+      automatically once you are signed in.
+    </p>
+  </div>
+<script>
+  const params = new URLSearchParams(location.search);
+  const serverInput = document.getElementById('server');
+  const statusEl = document.getElementById('status');
+  const button = document.getElementById('go');
+
+  // When this page is served from Jellyfin's own web root (/web/login.html), the
+  // server is simply this page's origin - no need to type anything.
+  serverInput.value = params.get('server') || location.origin;
+  document.getElementById('username').focus();
+
+  function setStatus(text, cls) {
+    statusEl.textContent = text;
+    statusEl.className = cls || '';
+  }
+
+  async function go() {
+    const server = serverInput.value.trim().replace(/\/+$/, '');
+    const username = document.getElementById('username').value;
+    const password = document.getElementById('password').value;
+    if (!server || !username) {
+      setStatus('Server url and username are required.', 'err');
+      return;
+    }
+
+    button.disabled = true;
+    setStatus('Signing in…');
+
+    try {
+      const device = 'Grayjay Jellyfin plugin';
+      // crypto.randomUUID() only exists in secure contexts (https/localhost); this
+      // page may be served over plain http on a LAN, so fall back to a v4 generator.
+      const deviceId = (crypto.randomUUID)
+        ? crypto.randomUUID()
+        : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+            const r = Math.random() * 16 | 0;
+            return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+          });
+      const auth = 'MediaBrowser Client="' + device + '", Version="1", DeviceId="' + deviceId + '", Device="' + device + '"';
+
+      // Login with the LEGACY header name: an "Authorization" header here carries no
+      // token, and Grayjay's interceptor would capture it and close the window before
+      // the real token is ever sent.
+      const resp = await fetch(server + '/Users/AuthenticateByName', {
+        method: 'POST',
+        headers: { 'X-Emby-Authorization': auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ Username: username, Pw: password })
+      });
+      if (!resp.ok) {
+        setStatus('Jellyfin answered ' + resp.status + ' — check the server url and your credentials.', 'err');
+        button.disabled = false;
+        return;
+      }
+      const data = await resp.json();
+      if (!data.AccessToken) {
+        setStatus('Sign-in succeeded but the response carried no token.', 'err');
+        button.disabled = false;
+        return;
+      }
+
+      // Fire requests carrying the REAL token until Grayjay captures it and closes us.
+      const capture = 'MediaBrowser Token="' + data.AccessToken + '", Client="' + device + '", Version="1", DeviceId="' + deviceId + '", Device="' + device + '"';
+      setStatus('Signed in — waiting for Grayjay to capture the token…', 'ok');
+      for (let i = 0; i < 40; i++) {
+        try { await fetch(server + '/System/Info', { headers: { 'Authorization': capture } }); } catch (e) {}
+        await new Promise(r => setTimeout(r, 250));
+      }
+      setStatus('Still waiting for Grayjay — you can close this window.', 'ok');
+    } catch (e) {
+      setStatus('Could not reach the server: ' + e.message, 'err');
+      button.disabled = false;
+    }
+  }
+
+  document.getElementById('password').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') go();
+  });
+</script>
+</body>
+</html>

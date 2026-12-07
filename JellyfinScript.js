@@ -17,6 +17,10 @@ source.getContentDetails = getContentDetails;
 source.isChannelUrl = isChannelUrl;
 source.getChannel = getChannel;
 source.getChannelContents = getChannelContents;
+source.getChannelCapabilities = getChannelCapabilities;
+source.getSearchChannelContentsCapabilities = getSearchChannelContentsCapabilities;
+source.searchChannelContents = searchChannelContents;
+source.getChannelPlaylists = getChannelPlaylists;
 source.isPlaylistUrl = isPlaylistUrl;
 source.getPlaylist = getPlaylist;
 source.searchSuggestions = searchSuggestions;
@@ -24,8 +28,15 @@ source.getSearchCapabilities = getSearchCapabilities;
 source.search = search;
 source.searchChannels = searchChannels;
 source.searchPlaylists = searchPlaylists;
+source.searchChannelVideos = searchChannelVideos;
+source.getSearchChannelVideoCapabilities = getSearchChannelVideoCapabilities;
 source.getComments = getComments;
 source.getSubComments = getSubComments;
+source.getContentChapters = getContentChapters;
+source.getContentRecommendations = getContentRecommendations;
+source.getUserPlaylists = getUserPlaylists;
+source.getUserSubscriptions = getUserSubscriptions;
+source.requestAuth = requestAuth;
 
 class JellyfinContentPager extends ContentPager {
   constructor({ url, type, limit = 20, errorMessage = "Could not fetch items" }) {
@@ -94,7 +105,7 @@ class JellyfinSearchContentPager extends ContentPager {
 
   nextPage() {
     const requestedItems = this.items.slice(0, this.limit);
-    const url = toUrl(`/Items?ids=${requestedItems.join(",")}`);
+    const url = toUrl(`/Items?ids=${requestedItems.join(",")}&fields=DateCreated,PremiereDate`);
     let body = simpleJsonGet(url, this.errorMessage).body;
     let items = body.Items;
     let authors = extractAuthors(items, this.authorCache);
@@ -107,8 +118,11 @@ class JellyfinSearchContentPager extends ContentPager {
   }
 }
 
+const SCRIPT_REVISION = "2026-12-07.1";
+
 function enable(conf) {
   config = conf;
+  debugLog("Jellyfin plugin script revision " + SCRIPT_REVISION + " enabled");
   return config;
 };
 
@@ -122,7 +136,7 @@ function getHome(continuationToken) {
 };
 
 function isContentDetailsUrl(url) {
-  return isType(url, ["Episode", "Movie", "Video", "Audio"]);
+  return urlTypeIn(url, ["Episode", "Movie", "Video", "Audio"]);
 };
 
 function getContentDetails(url) {
@@ -130,6 +144,12 @@ function getContentDetails(url) {
 
   if (itemId == null) {
     throw new ScriptException("Could not parse item id from url");
+  }
+
+  if (!usesProxyAuth() && !isLoggedInSafe()) {
+    throw new ScriptLoginRequiredException(
+      "Log in to your Jellyfin server to browse its content",
+    );
   }
 
   const playbackDetails = {
@@ -142,11 +162,14 @@ function getContentDetails(url) {
       ],
       TranscodingProfiles: [
         {
-          Container: "mp4",
+          // Classic MPEG-TS HLS: universally supported by players. The fmp4 variant
+          // (Container "mp4") stalls some players between "details loaded" and playback.
+          Container: "ts",
           Type: "Video",
           VideoCodec: "h264",
           AudioCodec: "aac",
           Protocol: "hls",
+          BreakOnNonKeyFrames: false,
         },
         { Container: "mp3", Type: "Audio", AudioCodec: "aac", Protocol: "hls" },
       ],
@@ -162,7 +185,7 @@ function getContentDetails(url) {
   ];
 
   const [details, ...playbackInfos] = batchedJSONRequests([
-    { url: toUrl(`/Items/${itemId}?fields=DateCreated`) },
+    { url: toUrl(`/Items/${itemId}?fields=DateCreated,Chapters`) },
     ...playbackRequestPayloads.map((payload) => ({
       url: toUrl(`/Items/${itemId}/PlaybackInfo`),
       body: JSON.stringify(payload),
@@ -184,6 +207,33 @@ function getContentDetails(url) {
   }
 };
 
+// PLAYBACK URLS
+// Player-facing urls need to be self-authenticating: the app's player fetches them
+// itself (ExoPlayer on Android, a loopback proxy on desktop), outside the plugin's
+// authenticated http client.
+// - Direct play uses ?static=true so the player gets the original file with range
+//   support; without it Jellyfin remuxes the file chunked, which breaks seeking and
+//   duration display.
+// - In proxy mode the token is known and is appended as api_key; in direct mode the
+//   token lives in Grayjay's own auth storage and Jellyfin serves direct streams to
+//   local-network clients, like its own web app does.
+function streamUrl(path, params) {
+  let url = new URL(toUrl(path));
+  url.searchParams.set("static", "true");
+  if (usesProxyAuth()) {
+    url.searchParams.set("api_key", cfg().constants.token);
+  }
+  for (let key in params || {}) url.searchParams.set(key, params[key]);
+  return url.toString();
+}
+
+function normalizeTranscodeUrl(transcodingUrl) {
+  // Jellyfin emits paths like "/videos/<id>/master.m3u8?&DeviceId=..." - the empty
+  // leading query parameter is harmless to browsers but some players dislike it
+  let url = (transcodingUrl || "").replace(/^([^?]*)\?&/, "$1?");
+  return toUrl(url);
+}
+
 function extractSources(details, mediaSource, itemId) {
   if (mediaSource == null) {
     return { sources: [], subtitles: [] };
@@ -196,10 +246,11 @@ function extractSources(details, mediaSource, itemId) {
   if (hls) {
     sources.push(
       new HLSSource({
-        url: toUrl(mediaSource.TranscodingUrl),
+        url: normalizeTranscodeUrl(mediaSource.TranscodingUrl),
         duration: toDuration(mediaSource.RunTimeTicks),
         priority: true,
         requestModifier: { headers: mediaSource.RequiredHttpHeaders },
+        language: unknownLanguage(),
       }),
     );
   } else {
@@ -208,13 +259,13 @@ function extractSources(details, mediaSource, itemId) {
       if (mediaStream.Type == "Video") {
         sources.push(
           new VideoUrlSource({
-            codec: mediaStream.codec,
+            codec: mediaStream.Codec || mediaStream.codec,
             name: mediaStream.DisplayTitle,
             width: mediaStream.Width,
             height: mediaStream.Height,
             duration: toDuration(mediaSource.RunTimeTicks),
             container: `video/${mediaSource.Container}`,
-            url: toUrl(`/Videos/${itemId}/stream`),
+            url: streamUrl(`/Videos/${itemId}/stream`),
           }),
         );
       }
@@ -222,12 +273,13 @@ function extractSources(details, mediaSource, itemId) {
       if (mediaStream.Type == "Audio") {
         sources.push(
           new AudioUrlSource({
-            name: mediaStream.Type,
+            name: mediaStream.DisplayTitle || mediaStream.Type,
             container: mediaStream.Container,
             codec: mediaStream.Codec,
             bitrate: mediaStream.BitRate,
             duration: toDuration(mediaSource.RunTimeTicks),
-            url: toUrl(`/Audio/${itemId}/stream`),
+            url: streamUrl(`/Audio/${itemId}/stream`),
+            language: unknownLanguage(),
           }),
         );
       }
@@ -259,7 +311,7 @@ function buildOriginalVideoSource(mediaSource, itemId) {
     height: videoStream.Height,
     duration: toDuration(mediaSource.RunTimeTicks),
     container: `video/${mediaSource.Container}`,
-    url: toUrl(`/Videos/${itemId}/stream`),
+    url: streamUrl(`/Videos/${itemId}/stream`),
   });
 }
 
@@ -268,7 +320,7 @@ function buildHlsVariantSource(mediaSource, preset) {
 
   return new HLSSource({
     name: preset.name,
-    url: toUrl(mediaSource.TranscodingUrl),
+    url: normalizeTranscodeUrl(mediaSource.TranscodingUrl),
     duration: toDuration(mediaSource.RunTimeTicks),
     priority: false,
     requestModifier: { headers: mediaSource.RequiredHttpHeaders },
@@ -305,10 +357,10 @@ function buildSubtitles(details, mediaSource) {
       format: "text/vtt",
 
       getSubtitles() {
-        const resp = http.GET(url, authHeaders(), false);
+        const resp = http.GET(url, authHeaders(), usesAuthClient());
 
         if (!resp.isOk) {
-          throw new ScriptException(error || "Could not fetch subtitles");
+          throw new ScriptException(`Could not fetch subtitles [${resp.code}]`);
         }
 
         return resp.body;
@@ -347,7 +399,7 @@ function buildVideoSources(playbackVariants, itemId) {
 }
 
 function audioContent(details, mediaSource, itemId) {
-  let { sources, _subtitles } = extractSources(
+  let { sources } = extractSources(
     details,
     mediaSource,
     itemId,
@@ -356,7 +408,7 @@ function audioContent(details, mediaSource, itemId) {
   const [author] = extractAuthors([details], {});
 
   return new PlatformVideoDetails({
-    id: new PlatformID(PLATFORM, details.Id, config.id),
+    id: new PlatformID(PLATFORM, details.Id, cfg().id),
     author: author,
     name: details.Name,
     thumbnails: audioDetailThumbnails(details),
@@ -365,8 +417,11 @@ function audioContent(details, mediaSource, itemId) {
     duration: toDuration(details.RunTimeTicks),
     viewCount: null,
     isLive: false,
-    description: null,
-    video: new VideoSourceDescriptor(sources),
+    description: details.Overview || null,
+    // Audio-only content, presented the way the SoundCloud plugin does it: an
+    // un-muxed descriptor with empty video sources so the app plays it as music
+    // and shows the artwork, instead of a black video player
+    video: new UnMuxVideoSourceDescriptor([], sources),
     url: itemWebUrl(details.Id, "Audio"),
   });
 }
@@ -379,15 +434,15 @@ function videoContent(details, playbackVariants, itemId) {
   const [author] = extractAuthors([details], {});
 
   return new PlatformVideoDetails({
-    id: new PlatformID(PLATFORM, details.Id, config.id),
+    id: new PlatformID(PLATFORM, details.Id, cfg().id),
     author: author,
     name: details.Name,
     thumbnails: itemThumbnails(details.Id),
-    dateTime: new Date(details.DateCreated).getTime() / 1000,
+    dateTime: new Date(details.PremiereDate || details.DateCreated).getTime() / 1000,
     duration: toDuration(details.RunTimeTicks),
     viewCount: null,
     isLive: false,
-    description: null,
+    description: details.Overview || null,
     subtitles: subtitles,
     video: new VideoSourceDescriptor(sources),
     url: itemWebUrl(details.Id, "Video"),
@@ -395,9 +450,95 @@ function videoContent(details, playbackVariants, itemId) {
 }
 
 function isChannelUrl(url) {
-  // TODO: Add back Person, Studio
-  return isType(url, ["Series", "MusicArtist"]);
+  return urlTypeIn(url, ["Series", "MusicArtist", "Person", "Studio", "Genre", "MusicGenre", "Channel"]);
 };
+
+// Channel types whose children are looked up through a query filter instead of
+// ParentId (ParentId only works for containers like Series and folders).
+const CHANNEL_QUERY_FILTERS = {
+  Person: "PersonIds",
+  MusicArtist: "AlbumArtistIds",
+  Genre: "GenreIds",
+  MusicGenre: "GenreIds",
+  Studio: "StudioIds",
+};
+
+function channelContentsUrl(itemId, itemType) {
+  const filter = CHANNEL_QUERY_FILTERS[itemType];
+  if (filter != null) {
+    // MusicArtist: a SoundCloud-like discography feed - every track the artist
+    // appears on (including group releases), newest first. ArtistIds matches any
+    // artist credit; AlbumArtistIds would miss featured/performance-only tracks.
+    if (filter === "AlbumArtistIds") {
+      return toUrl(`/Items?ArtistIds=${itemId}&IncludeItemTypes=Audio&Recursive=true&fields=AlbumId,PremiereDate&SortBy=PremiereDate&SortOrder=Descending`);
+    }
+
+    let url = toUrl(`/Items?${filter}=${itemId}&Recursive=true&SortBy=SortName`);
+    // Person/Studio/Genre: keep videos and music only - Recursive over the whole
+    // library would otherwise pull in playlists and folder items as well
+    url = withQuery(url, { IncludeItemTypes: "Movie,Episode,Video,MusicVideo,Audio" });
+    return url;
+  }
+
+  if (itemType === "Series") {
+    // Seasons come through as playlists on the channel page (getChannelPlaylists);
+    // the episodes of all seasons are the channel's videos.
+    return toUrl(`/Shows/${itemId}/Episodes`);
+  }
+
+  return toUrl(`/Items?ParentId=${itemId}`);
+}
+
+// Series channel contents, ordered the way the Crunchyroll plugin does it:
+// one page per season, newest season first (the specials season goes last), and
+// episodes oldest-first inside each season - so playback order never jumps years.
+function orderSeasons(seasons) {
+  return (seasons || []).slice().sort((a, b) => {
+    const ai = typeof a.IndexNumber === "number" ? a.IndexNumber : Number.MAX_SAFE_INTEGER;
+    const bi = typeof b.IndexNumber === "number" ? b.IndexNumber : Number.MAX_SAFE_INTEGER;
+    return bi - ai;
+  });
+}
+
+class JellyfinSeriesPager extends ContentPager {
+  constructor(seriesId, errorMessage = "Could not fetch Channel contents") {
+    super([], false);
+    this.seriesId = seriesId;
+    this.errorMessage = errorMessage;
+    this.authorCache = {};
+    this.seasons = orderSeasons(
+      simpleJsonGet(toUrl(`/Shows/${seriesId}/Seasons`), errorMessage).body.Items,
+    );
+    this.seasonIndex = 0;
+
+    if (this.seasons.length > 0) {
+      this.results = this.loadSeason(this.seasons[0]);
+      this.seasonIndex = 1;
+      this.hasMore = this.seasonIndex < this.seasons.length;
+    }
+  }
+
+  loadSeason(season) {
+    const body = simpleJsonGet(
+      toUrl(`/Shows/${this.seriesId}/Episodes?seasonId=${season.Id}`),
+      this.errorMessage,
+    ).body;
+    // Jellyfin returns a season's episodes oldest-first; the Crunchyroll plugin
+    // shows them newest-first within the season (its toReversed() over a
+    // chronological API list) - match that.
+    const items = (body.Items || []).slice().reverse();
+    const authors = extractAuthors(items, this.authorCache);
+    return formatEntries({ items, authors });
+  }
+
+  nextPage() {
+    const season = this.seasons[this.seasonIndex];
+    this.seasonIndex += 1;
+    this.results = this.loadSeason(season);
+    this.hasMore = this.seasonIndex < this.seasons.length;
+    return this;
+  }
+}
 
 function getChannel(url) {
   const itemId = extractItemId(url);
@@ -407,25 +548,116 @@ function getChannel(url) {
   }
 
   const item = simpleJsonGet(itemApiUrl(itemId)).body;
+  const channel = formatItem(item);
 
-  return formatItem(item);
+  if (channel instanceof PlatformChannel) {
+    return channel;
+  }
+
+  // Persons and other non-container types format as channels as well
+  return new PlatformChannel({
+    id: itemId(item),
+    name: item.Name,
+    description: item.Overview || null,
+    thumbnail: channelThumbnail(item),
+    banner: banner({ item }),
+    url: itemWebUrl(item.Id, item.Type),
+    subscribers: null,
+    links: externalLinks(item),
+  });
 };
 
-function getChannelContents(url) {
+function getChannelContents(url, type, order, filters) {
   const itemId = extractItemId(url);
 
   if (itemId == null) {
     throw new ScriptException("Could not parse channel id");
   }
 
+  let itemType = extractItemType(url);
+  if (itemType == null) {
+    itemType = simpleJsonGet(itemApiUrl(itemId)).body.Type;
+  }
+
+  if (itemType === "Series") {
+    return new JellyfinSeriesPager(itemId);
+  }
+
   return new JellyfinContentPager({
-    url: toUrl(`/Items?ParentId=${itemId}`),
+    type: itemType,
+    url: channelContentsUrl(itemId, itemType),
     errorMessage: "Could not fetch Channel contents",
   });
 };
 
+function getChannelCapabilities() {
+  return {
+    types: [Type.Feed.Videos, Type.Feed.Mixed],
+    sorts: [Type.Order.Chronological],
+  };
+};
+
+function getSearchChannelContentsCapabilities() {
+  return {
+    types: [Type.Feed.Videos],
+    sorts: [Type.Order.Chronological],
+  };
+};
+
+function searchChannelContents(channelUrl, query, type, order, filters) {
+  const itemId = extractItemId(channelUrl);
+  if (itemId == null) {
+    return new ContentPager([], false, {});
+  }
+
+  let itemType = extractItemType(channelUrl);
+  if (itemType == null) {
+    itemType = simpleJsonGet(itemApiUrl(itemId)).body.Type;
+  }
+
+  const baseUrl = new URL(channelContentsUrl(itemId, itemType));
+  baseUrl.searchParams.set("searchTerm", query);
+
+  return new JellyfinContentPager({
+    type: itemType,
+    url: baseUrl.toString(),
+    errorMessage: "Channel search failed",
+  });
+};
+
+// Seasons of a series and albums of an artist are the channel's playlists
+function getChannelPlaylists(url) {
+  const itemId = extractItemId(url);
+  if (itemId == null) {
+    return new ContentPager([], false, {});
+  }
+
+  let itemType = extractItemType(url);
+  if (itemType == null) {
+    itemType = simpleJsonGet(itemApiUrl(itemId)).body.Type;
+  }
+
+  let playlistUrl;
+  if (itemType === "Series") {
+    playlistUrl = toUrl(`/Shows/${itemId}/Seasons`);
+  } else if (itemType === "MusicArtist") {
+    playlistUrl = toUrl(`/Items?ArtistIds=${itemId}&Recursive=true&IncludeItemTypes=MusicAlbum&fields=PremiereDate,ProductionYear`);
+  } else {
+    return new ContentPager([], false, {});
+  }
+
+  const body = simpleJsonGet(playlistUrl, "Could not fetch channel playlists").body;
+  let items = (body.Items || []).filter((item) => item.Type === "Season" || item.Type === "MusicAlbum");
+  if (itemType === "Series") {
+    items = orderSeasons(items);
+  }
+  const results = items.map((item) => formatItem(item)).filter((item) => item != null);
+
+  return new ContentPager(results, false, {});
+};
+
 function isPlaylistUrl(url) {
-  return isType(url, ["Playlist", "MusicAlbum", "Season", "Folder"]);
+  return urlTypeIn(url, ["Playlist", "ManualPlaylistsFolder", "PlaylistsFolder", "MusicAlbum", "Season", "Folder"]);
 };
 
 function getPlaylist(url) {
@@ -436,7 +668,7 @@ function getPlaylist(url) {
     throw new ScriptException("Could not parse playlist id");
   }
 
-  const item = simpleJsonGet(itemApiUrl(itemId)).body;
+  const item = simpleJsonGet(itemApiUrl(itemId), "Could not fetch playlist").body;
   const [author] = extractAuthors([item], {});
 
   const contents = new JellyfinContentPager({
@@ -445,7 +677,7 @@ function getPlaylist(url) {
   });
 
   return new PlatformPlaylistDetails({
-    id: new PlatformID(PLATFORM, item.Id, config.id),
+    id: new PlatformID(PLATFORM, item.Id, cfg().id),
     name: item.Name,
     thumbnail: thumbnail({ item, query: { fillWidth: 240 } }),
     banner: banner({ item }),
@@ -460,7 +692,7 @@ function getPlaylist(url) {
 
 function searchSuggestions(searchTerm) {
   try {
-    const resp = simpleJsonGet(toUrl(`/Search/Hints?searchTerm=${searchTerm}`));
+    const resp = simpleJsonGet(toUrl(`/Search/Hints?searchTerm=${encodeURIComponent(searchTerm)}`));
 
     return resp.body.SearchHints.map((item) => item.Name).filter(onlyUnique);
   } catch (e) {
@@ -476,6 +708,17 @@ function getSearchCapabilities() {
   };
 };
 
+function getSearchChannelVideoCapabilities() {
+  return {
+    types: [Type.Feed.Videos],
+    sorts: [],
+  };
+};
+
+function searchChannelVideos(channelUrl, query, type, order, filters) {
+  return searchChannelContents(channelUrl, query, type, order, filters);
+};
+
 function search(query, type, order, filters, channelId) {
   const url = toUrl('/Search/Hints?MediaTypes=Video,Audio')
 
@@ -483,8 +726,7 @@ function search(query, type, order, filters, channelId) {
 };
 
 function searchChannels(query) {
-  // TODO: Add back Person, Studio
-  const url = toUrl('/Search/Hints?includeItemTypes=Channel,Genre,MusicArtist,MusicGenre,Series')
+  const url = toUrl('/Search/Hints?includeItemTypes=Channel,Genre,MusicArtist,MusicGenre,Person,Series,Studio')
 
   return new JellyfinSearchContentPager({ url, query });
 };
@@ -515,15 +757,138 @@ function getSubComments(comment) {
   return new CommentPager([], false, {});
 };
 
+
+// CHAPTERS - Jellyfin stores named chapters per item
+function getContentChapters(url) {
+  const itemId = extractItemId(url);
+  if (itemId == null) return [];
+
+  const item = simpleJsonGet(toUrl(`/Items/${itemId}?fields=Chapters`), "Could not fetch chapters").body;
+  const chapters = item.Chapters || [];
+  if (chapters.length === 0) return [];
+
+  const duration = toDuration(item.RunTimeTicks);
+  return chapters.map((chapter, index) => {
+    const timeStart = toDuration(chapter.StartPositionTicks);
+    const timeEnd = index + 1 < chapters.length
+      ? toDuration(chapters[index + 1].StartPositionTicks)
+      : duration;
+    return {
+      name: chapter.Name || `Chapter ${index + 1}`,
+      type: Type.Chapter.NORMAL,
+      timeStart: timeStart,
+      timeEnd: timeEnd,
+    };
+  });
+};
+
+// RECOMMENDATIONS - Jellyfin computes similar items
+function getContentRecommendations(url) {
+  const itemId = extractItemId(url);
+  if (itemId == null) return new ContentPager([], false, {});
+
+  return new JellyfinContentPager({
+    url: toUrl(`/Items/${itemId}/Similar?limit=20`),
+    errorMessage: "Could not fetch recommendations",
+  });
+};
+
+// The user's own Jellyfin playlists ("Import own Playlists" roadmap item)
+function getUserPlaylists() {
+  if (!usesProxyAuth() && !isLoggedInSafe()) return [];
+
+  const body = simpleJsonGet(
+    toUrl("/Items?IncludeItemTypes=Playlist&Recursive=true"),
+    "Could not fetch playlists",
+  ).body;
+
+  return (body.Items || [])
+    .filter((item) => item.Type === "Playlist")
+    .map((item) => itemWebUrl(item.Id, "Playlist"));
+};
+
+function getUserSubscriptions() {
+  // Jellyfin has no channel subscriptions
+  return [];
+};
+
+function requestAuth() {
+  throw new LoginRequiredException("Open the Jellyfin source settings to log in");
+};
+
+// The app requires language as a string on audio sources (HLSSource / AudioUrlSource)
+function unknownLanguage() {
+  try {
+    return Language.UNKNOWN;
+  } catch (e) {
+    return "unknown";
+  }
+}
+
 // HELPERS
+// Config access: the engine calls source.enable(config) on properly enabled
+// instances, but evaluates the script (and lazy checks like isChannelUrl) on
+// instances that were only initialized. The engine then provides plugin.config
+// itself, so fall back to it - otherwise cfg().constants is undefined and every
+// url builder throws "Cannot read properties of undefined (reading 'uri')".
+function cfg() {
+  if (config && config.constants) return config;
+  try {
+    if (typeof plugin !== "undefined" && plugin.config && plugin.config.constants) {
+      config = plugin.config;
+    }
+  } catch (e) {
+    // plugin is not declared in this runtime
+  }
+  return config;
+}
+
+// Two auth modes share this script:
+// - proxy mode: the auth proxy baked the access token into constants.token; every
+//   request carries the header itself.
+// - direct mode: no token in the config - Grayjay's authenticated http client injects
+//   the Authorization header it captured during the plugin's webview login
+//   (authentication.loginUrl in the config).
+function usesProxyAuth() {
+  return Boolean(cfg().constants.token);
+}
+
+function usesAuthClient() {
+  return !usesProxyAuth();
+}
+
+function debugLog(message) {
+  try {
+    bridge.log(message);
+  } catch (e) {
+    console.log(message);
+  }
+}
+
+// bridge.isLoggedIn may not exist in every runtime; fail open so a missing bridge
+// never blocks content.
+function isLoggedInSafe() {
+  try {
+    return bridge.isLoggedIn();
+  } catch (e) {
+    return true;
+  }
+}
+
 function authHeaders() {
+  if (!usesProxyAuth()) {
+    return {};
+  }
   return {
-    authorization: `MediaBrowser Token="${config.constants.token}", Client="${config.constants.client}", Version="${config.constants.version}", DeviceId="${config.constants.device_id}", Device="${config.constants.device_name}"`,
+    authorization: `MediaBrowser Token="${cfg().constants.token}", Client="${cfg().constants.client}", Version="${cfg().constants.version}", DeviceId="${cfg().constants.device_id}", Device="${cfg().constants.device_name}"`,
   };
 }
 
 function toUrl(path) {
-  return `${config.constants.uri}${path}`;
+  // The server url is often entered with a trailing slash while Jellyfin paths start
+  // with one - Jellyfin 10.11 answers 404 to the doubled slash
+  const base = (cfg().constants.uri || "").replace(/\/+$/, "");
+  return `${base}/${path.replace(/^\/+/, "")}`;
 }
 
 function itemApiUrl(id) {
@@ -596,16 +961,17 @@ function isKnownItemUrl(url) {
 }
 
 function simpleJsonGet(url, error) {
+  // resp.body is read-only on the response host object, so parse without reassigning
   const resp = simpleGet(url, error);
-  resp.body = JSON.parse(resp.body);
-  return resp;
+  const parsed = JSON.parse(resp.body);
+  return { code: resp.code, isOk: resp.isOk, url: resp.url, headers: resp.headers, body: parsed };
 }
 
 function simpleGet(url, error) {
-  const resp = http.GET(url, authHeaders(), false);
+  const resp = http.GET(url, authHeaders(), usesAuthClient());
 
   if (!resp.isOk) {
-    throw new ScriptException(error || "Failed to request data from Jellyfin");
+    throw new ScriptException(`${error} [${resp.code}]: ${(resp.body || "").substring(0, 120)}`);
   }
 
   return resp;
@@ -621,11 +987,14 @@ function batchedJSONRequests(requests, error) {
   }
   const responses = batchedRequests(requests, error);
 
-  for (const response of responses) {
-    response.body = JSON.parse(response.body);
-  }
-
-  return responses;
+  // resp.body is read-only on the response host object, so build plain result objects
+  return responses.map((response) => ({
+    code: response.code,
+    isOk: response.isOk,
+    url: response.url,
+    headers: response.headers,
+    body: JSON.parse(response.body),
+  }));
 }
 
 function batchedRequests(requests, error) {
@@ -633,6 +1002,7 @@ function batchedRequests(requests, error) {
 
   for (const request of requests) {
     const headers = Object.assign(authHeaders(), request.headers || {});
+    const useAuth = usesAuthClient();
 
     if (request.body != null) {
       client.requestWithBody(
@@ -640,10 +1010,10 @@ function batchedRequests(requests, error) {
         request.url,
         request.body,
         headers,
-        false,
+        useAuth,
       );
     } else {
-      client.request(request.method || "GET", request.url, headers, false);
+      client.request(request.method || "GET", request.url, headers, useAuth);
     }
   }
 
@@ -681,6 +1051,17 @@ function isType(url, types) {
   return types.includes(resp.body.Type);
 }
 
+// Like isType, but never throws: the app calls the is*Url checks on arbitrary urls
+// (issue #5), and a network failure there must not crash the app.
+function urlTypeIn(url, types) {
+  try {
+    return isType(url, types);
+  } catch (e) {
+    debugLog("urlTypeIn: ignoring failed lookup for " + url + ": " + e);
+    return false;
+  }
+}
+
 function onlyUnique(value, index, array) {
   return array.indexOf(value) == index;
 }
@@ -702,15 +1083,15 @@ function map_push_duplicate(map, key, value, index) {
 }
 
 function toDuration(runTimeTicks) {
-  return Math.round(runTimeTicks / 10_000_000);
+  return Math.round((runTimeTicks || 0) / 10_000_000);
 }
 
 function author(item) {
   return new PlatformAuthorLink(
-    new PlatformID(PLATFORM, item.Id, config.id),
+    new PlatformID(PLATFORM, item.Id, cfg().id),
     item.Name,
     itemUrl(item),
-    thumbnail({ item, query: { fillWidth: 256} })
+    channelThumbnail(item)
   );
 }
 
@@ -764,6 +1145,19 @@ function taggedItemThumbnails(itemId, tag, imageType = "Primary") {
   ]);
 }
 
+function audioThumbnails(item) {
+  if (item?.AlbumId && item?.AlbumPrimaryImageTag) {
+    return taggedItemThumbnails(item.AlbumId, item.AlbumPrimaryImageTag);
+  }
+  if (item?.Id && item?.ImageTags?.Primary) {
+    return taggedItemThumbnails(item.Id, item.ImageTags.Primary);
+  }
+  if (item?.AlbumId) {
+    return itemThumbnails(item.AlbumId);
+  }
+  return itemThumbnails(item.Id);
+}
+
 function audioDetailThumbnails(details) {
   if (details?.AlbumId && details?.AlbumPrimaryImageTag) {
     return taggedItemThumbnails(details.AlbumId, details.AlbumPrimaryImageTag);
@@ -788,7 +1182,7 @@ function parseItem(item) {
       // case "MusicVideo":
       // case "Video":
       return new PlatformVideo({
-        id: new PlatformID(PLATFORM, item.Id, config.id),
+        id: new PlatformID(PLATFORM, item.Id, cfg().id),
         name: item.Name,
         thumbnails: itemThumbnails(item.Id),
         // uploadDate: new Date(item.DateCreated).getTime() / 1000,
@@ -798,20 +1192,19 @@ function parseItem(item) {
       });
 
     case "Audio":
+      // Cover art chain like the SoundCloud plugin: track's own image, else the
+      // album's tagged image, else the album's image
       return new PlatformVideo({
-        id: new PlatformID(PLATFORM, item.Id, config.id),
+        id: new PlatformID(PLATFORM, item.Id, cfg().id),
         name: item.Name,
-        thumbnails: item.AlbumId
-          ? itemThumbnails(item.AlbumId)
-          : itemThumbnails(item.Id),
-        // uploadDate: new Date(item.DateCreated).getTime() / 1000,
+        thumbnails: audioThumbnails(item),
         url: itemWebUrl(item.Id, "Audio"),
         duration: toDuration(item.RunTimeTicks),
         isLive: false,
       });
     case "AudioBook":
       return new PlatformVideo({
-        id: new PlatformID(PLATFORM, item.Id, config.id),
+        id: new PlatformID(PLATFORM, item.Id, cfg().id),
         name: item.Name,
         thumbnails: itemThumbnails(item.Id),
         // uploadDate: new Date(item.DateCreated).getTime() / 1000,
@@ -829,17 +1222,13 @@ function parseItem(item) {
     case "Studio":
     case "Series":
       return new PlatformChannel({
-        id: new PlatformID(PLATFORM, item.Id, config.id),
+        id: new PlatformID(PLATFORM, item.Id, cfg().id),
         name: item.Name,
-        description: item.Overview,
-        thumbnail: thumbnail({ item }),
+        description: item.Overview || channelFallbackDescription(item),
+        thumbnail: channelThumbnail(item),
         banner: banner({ item }),
         url: itemWebUrl(item.Id, item.Type),
-        links: item.ExternalUrls?.reduce((acc, item) => {
-          acc[item.Name] = item.Url;
-          return acc;
-        }, {})
-
+        links: externalLinks(item),
       });
     // return new
 
@@ -848,7 +1237,7 @@ function parseItem(item) {
     case "MusicAlbum":
       // case "Program":
       return new PlatformPlaylist({
-        id: new PlatformID(PLATFORM, item.Id, config.id),
+        id: new PlatformID(PLATFORM, item.Id, cfg().id),
         name: item.Name,
         url: itemWebUrl(item.Id, item.Type),
         thumbnail: banner({ item }),
@@ -863,12 +1252,14 @@ function extractAuthors(items, authors) {
     .filter(authorId => !(authorId in authors))
     .filter(onlyUnique);
 
-  if (uniqueIds.length == 0) return [];
-
-  simpleJsonGet(toUrl(`/Items?Ids=${uniqueIds.join(",")}`))
-    .body
-    .Items
-    .forEach((item) => authors[item.Id] = author(item));
+  // Resolve from the cache (the same author usually covers every page of a series -
+  // returning [] here made every page after the first lose its author entirely)
+  if (uniqueIds.length > 0) {
+    simpleJsonGet(toUrl(`/Items?Ids=${uniqueIds.join(",")}`))
+      .body
+      .Items
+      .forEach((item) => authors[item.Id] = author(item));
+  }
 
   return authorIds.map((id) => id && authors[id]);
 }
@@ -895,9 +1286,9 @@ function authorId(item) {
 };
 
 function formatEntries({ items, authors }) {
-  return zip(items, authors).map(([item, author]) => {
-    return formatItem(item, author)
-  });
+  return zip(items, authors)
+    .map(([item, author]) => formatItem(item, author))
+    .filter((entry) => entry != null);
 }
 
 function zip(...args) {
@@ -922,12 +1313,12 @@ function formatItem(item, author) {
     case "Season":
       return new PlatformPlaylist({
         id: itemId(item),
-        author: author,
+        author: author || null,
         name: item.Name,
         url: url,
         thumbnail: banner({ item }),
         datetime: parseDate(item.PremiereDate || item.DateCreated),
-        videoCount: item.ChildCount
+        videoCount: item.ChildCount || null
       });
 
     case "Channel":
@@ -940,14 +1331,23 @@ function formatItem(item, author) {
       return new PlatformChannel({
         id: itemId(item),
         name: item.Name,
-        description: item.Overview || item.Description,
+        description: item.Overview || item.Description || channelFallbackDescription(item),
         url: url,
-        thumbnail: thumbnail({ item, order: ["Logo", "Thumb", "Primary"], query: { fillWidth: 128 } }),
+        thumbnail: channelThumbnail(item),
         banner: banner({ item }),
-        links: item.ExternalUrls?.reduce((acc, item) => {
-          acc[item.Name] = item.Url;
-          return acc;
-        }, {})
+        links: externalLinks(item),
+      });
+
+    case "Person":
+      return new PlatformChannel({
+        id: itemId(item),
+        name: item.Name,
+        description: item.Overview || channelFallbackDescription(item),
+        url: url,
+        thumbnail: thumbnail({ item, order: ["Primary", "Thumb"] }),
+        banner: null,
+        subscribers: null,
+        links: externalLinks(item),
       });
 
     default:
@@ -957,24 +1357,57 @@ function formatItem(item, author) {
           const contentType = item.MediaType || item.Type;
           return new PlatformVideo({
             id: itemId(item),
-            author: author,
+            author: author || null,
             name: item.Name,
-            thumbnails: itemThumbnails(item.Id),
+            // Audio tracks: album artwork via the SoundCloud-style fallback chain
+            thumbnails: item.MediaType === "Audio" ? audioThumbnails(item) : itemThumbnails(item.Id),
             url: itemWebUrl(item.Id, contentType),
             duration: toDuration(item.RunTimeTicks),
             isLive: false,
-            viewCount: item.UserData.PlaybackCount,
+            viewCount: item.UserData ? item.UserData.PlaybackCount : null,
             datetime: parseDate(item.PremiereDate || item.DateCreated),
         });
         }
 
       }
   };
-  throw new ScriptException("Unknown item type");
+  // Unknown types (rare hint results) are skipped instead of crashing the app
+  debugLog("formatItem: skipping unsupported item type " + item.Type);
+  return null;
+}
+
+// One consistent channel image everywhere: the same image type order and size for
+// channel pages, author links on videos, and search results.
+const CHANNEL_IMAGE_ORDER = ["Primary", "Thumb", "Logo"];
+
+function channelThumbnail(item) {
+  return thumbnail({ item, order: CHANNEL_IMAGE_ORDER, query: { fillWidth: 256 } });
+}
+
+// Libraries often carry bare studios/genres with no metadata at all - give the
+// channel page something honest instead of an empty description.
+function channelFallbackDescription(item) {
+  const labels = {
+    Studio: "Studio in your Jellyfin library",
+    Genre: "Genre in your Jellyfin library",
+    MusicGenre: "Genre in your Jellyfin library",
+    Person: "Person in your Jellyfin library",
+    MusicArtist: "Artist in your Jellyfin library",
+    Series: "Series in your Jellyfin library",
+  };
+  return labels[item.Type] || null;
+}
+
+function externalLinks(item) {
+  if (item.ExternalUrls == null) return null;
+  return item.ExternalUrls.reduce((acc, link) => {
+    acc[link.Name] = link.Url;
+    return acc;
+  }, {});
 }
 
 function itemId(item) {
-  return new PlatformID(PLATFORM, item.Id, config.id);
+  return new PlatformID(PLATFORM, item.Id, cfg().id);
 }
 
 function itemUrl({ Id, Type }) {
@@ -1002,13 +1435,20 @@ function thumbnail({ item, order = ["Primary", "Logo", "Thumb"], query }) {
 }
 
 function banner({ item, query }) {
-  if (item.BackdropImageTag != null) {
-    return withQuery(toUrl(`/Items/${item.Id}/Images/Backdrop?tag=${item.BackdropImageTag}]`), query);
-  } else if (item.BackgroundImageTags != null && item.BackdropImageTags.length > 0) {
-    return withQuery(toUrl(`/Items/${item.Id}/Images/Backdrop/0?tag=${item.BackdropImageTags[0]}]`), query);
-  } else {
-    return thumbnail({ item, query });
+  const backdropTag = (item.BackdropImageTags != null && item.BackdropImageTags.length > 0)
+    ? item.BackdropImageTags[0]
+    : null;
+
+  if (backdropTag != null) {
+    return withQuery(toUrl(`/Items/${item.Id}/Images/Backdrop/0?tag=${backdropTag}`), query);
   }
+
+  const thumb = thumbnail({ item, query });
+  if (thumb != null) return thumb;
+
+  // No primary image either: fall back to a logo so items without artwork still show
+  const logo = thumbnail({ item, order: ["Logo", "Thumb"], query });
+  return logo;
 }
 
 function withQuery(url, query) {
@@ -1020,7 +1460,8 @@ function withQuery(url, query) {
 }
 
 function parseDate(value) {
-  return new Date(value).getTime() / 1000;
+  const time = new Date(value).getTime();
+  return isNaN(time) ? null : time / 1000;
 }
 
 function getURLSearchParam(searchParams, key) {
@@ -1061,6 +1502,21 @@ const testExports = {
   batchedJSONRequests,
   batchedRequests,
   isType,
+  urlTypeIn,
+  getChannelCapabilities,
+  getSearchChannelContentsCapabilities,
+  searchChannelContents,
+  searchChannelVideos,
+  getSearchChannelVideoCapabilities,
+  getChannelPlaylists,
+  getContentChapters,
+  getContentRecommendations,
+  getUserPlaylists,
+  getUserSubscriptions,
+  requestAuth,
+  externalLinks,
+  streamUrl,
+  normalizeTranscodeUrl,
   map_push_duplicate,
   onlyUnique,
   toDuration,

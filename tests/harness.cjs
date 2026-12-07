@@ -1,6 +1,6 @@
 const path = require('node:path');
 
-const CLIENT_PATH = path.resolve(__dirname, '..', 'client.js');
+const CLIENT_PATH = path.resolve(__dirname, '..', 'JellyfinScript.js');
 
 class SimpleModel {
   constructor(obj) {
@@ -121,6 +121,13 @@ function installGlobals(httpImpl) {
       Mixed: 'MIXED',
       Streams: 'STREAMS',
       Videos: 'VIDEOS',
+    },
+    Order: {
+      Chronological: 'CHRONOLOGICAL',
+    },
+    Chapter: {
+      NORMAL: 'NORMAL',
+      SKIPPABLE: 'SKIPPABLE',
     },
   };
 
