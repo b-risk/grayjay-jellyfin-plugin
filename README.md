@@ -1,4 +1,4 @@
-> [!WARN]
+> [!WARNING]
 > FUTO is working on an official Jellyfin plugin, therefore this project is obsolete.
 
 ### Grayjay Jellyfin Plugin
